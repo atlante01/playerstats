@@ -1,4 +1,4 @@
-# PlayerStats (1.1.0 Bug Fix)
+# PlayerStats (1.1.01 Bug Fix)
 Adds statistics for each player
 
 ## Features
