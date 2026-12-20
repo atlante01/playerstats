@@ -38,7 +38,7 @@ local default_stats = {
     playtime = 0,
 }
 
-local join_times = {}
+local sessions = {}
 local dig_batches = {}
 local place_batches = {}
 
@@ -95,7 +95,7 @@ local function get_stats(playername)
     return stats
 end
 
-local function set_stats(playername, stats)
+local function set_stats(playername, stats, session, accounted_until)
     if not is_valid_playername or not stats or type(stats) ~= "table" then
         return false
     end
@@ -113,7 +113,14 @@ local function set_stats(playername, stats)
         return false
     end
 
-    return save_data("stats_" .. playername, data)
+    if not save_data("stats_" .. playername, data) then
+        return false
+    end
+
+    if session then
+        session.accounted_until = accounted_until
+    end
+    return true
 end
 
 -- Fonction to ensure player statistics are initialized
@@ -136,21 +143,6 @@ local function ensure_stats(playername)
     end
 
     return stats
-end
-
-local function modify_stat(playername, stat_key, amount)
-    if not playername or not stat_key or not amount or amount == 0 then
-        return false
-    end
-
-    local stats = ensure_stats(playername)
-    if not stats then
-        return false
-    end
-
-    -- We add the amount to the specified stat
-    stats[stat_key] = stats[stat_key] + amount
-    return set_stats(playername, stats) -- We replace the old stats by the new ones
 end
 
 local function player_exists(playername)
@@ -193,38 +185,64 @@ local function format_time(seconds)
     return formatted_hours_with_spaces .. "h " .. string.format("%02dm %02ds", minutes, secs)
 end
 
--- Function to update the playtime for a player 
--- This function calculates the time spent since the last join and updates the playtime stat 
--- It avoid to use globalstep, its more efficient and consume less resources
--- This is called when a player join/leave and when he use the commande "/r <player_name>"
--- Warning it can contain some bugs/errors
-local function update_playtime(playername)
-    if not playername or not join_times[playername] then
+local function start_of_day(timestamp)
+    local date = os.date("*t", timestamp)
+    date.hour, date.min, date.sec = 0, 0, 0
+    date.isdst = nil -- Let os.time determine whether DST was in effect at midnight.
+    return os.time(date)
+end
+
+local function get_daily_playtime(stats, day_start)
+    return stats.playtime_day_start == day_start and tonumber(stats.playtime_today) or 0
+end
+
+-- Apply connected time to the stats being written. Advance the session only after saving.
+local function account_playtime(playername, stats, current_time)
+    local session = sessions[playername]
+    if not session or current_time <= session.accounted_until then
+        return nil
+    end
+
+    local day_start = start_of_day(current_time)
+    local today_elapsed = current_time - math.max(day_start, session.accounted_until)
+    stats.playtime = stats.playtime + (current_time - session.accounted_until)
+    stats.playtime_today = get_daily_playtime(stats, day_start) + today_elapsed
+    stats.playtime_day_start = day_start
+    return session
+end
+
+local function update_playtime(playername, current_time)
+    local session = sessions[playername]
+    if not session or current_time <= session.accounted_until then
+        return false
+    end
+
+    local stats = ensure_stats(playername)
+    if not stats then
+        return false
+    end
+
+    account_playtime(playername, stats, current_time)
+    return set_stats(playername, stats, session, current_time)
+end
+
+local function modify_stat(playername, stat_key, amount)
+    if not playername or not stat_key or not amount or amount == 0 then
+        return false
+    end
+
+    local stats = ensure_stats(playername)
+    if not stats then
         return false
     end
 
     local current_time = os.time()
-    local session_time = current_time - join_times[playername]
-
-    if session_time > 0 then
-        modify_stat(playername, "playtime", session_time)
-        join_times[playername] = current_time
-
-        return true
+    local session
+    if stat_key == "playtime" then
+        session = account_playtime(playername, stats, current_time)
     end
-
-    return false
-end
-
-local function save_playtime(playername)
-    if not playername or not join_times[playername] then
-        return
-    end
-
-    local session_time = os.time() - join_times[playername]
-    if session_time > 0 then
-        modify_stat(playername, "playtime", session_time)
-    end
+    stats[stat_key] = stats[stat_key] + amount
+    return set_stats(playername, stats, session, current_time)
 end
 
 -- We use batches to avoid too many calls to modify_stat, like when we have more of 30+ player, it can be very dangerous in terms of used ressources
@@ -266,7 +284,11 @@ core.register_on_joinplayer(function(player)
 
     if playername and playername ~= "" then
         ensure_stats(playername)
-        join_times[playername] = os.time()
+        local joined_at = os.time()
+        sessions[playername] = {
+            joined_at = joined_at,
+            accounted_until = joined_at,
+        }
     end
 end)
 
@@ -278,19 +300,20 @@ core.register_on_leaveplayer(function(player, timed_out)
     local playername = player:get_player_name()
 
     if playername and playername ~= "" then
-        save_playtime(playername)
+        update_playtime(playername, os.time())
         process_dig_batch(playername)
         process_place_batch(playername)
 
-        join_times[playername] = nil
+        sessions[playername] = nil
     end
 end)
 
 -- We avoid to lost the playtime when the server shutdown
 -- This function will save the playtime for all players when the server is shutting down
 core.register_on_shutdown(function()
-    for playername, _ in pairs(join_times) do
-        save_playtime(playername)
+    local current_time = os.time()
+    for playername in pairs(sessions) do
+        update_playtime(playername, current_time)
     end
 end)
 
@@ -378,9 +401,8 @@ core.register_chatcommand("r", {
             return false, S("Player @1 not found", target)
         end
 
-        if core.player_exists(target) then
-            update_playtime(target)
-        end
+        local current_time = os.time()
+        update_playtime(target, current_time)
 
         local stats = get_stats(target)
         if not stats then
@@ -409,6 +431,16 @@ core.register_chatcommand("r", {
 
                     -- Playtime
                     S("Playtime: @1", C("#FCD203", format_time(stats.playtime)))
+
+        local daily_playtime = get_daily_playtime(stats, start_of_day(current_time))
+        msg = msg .. "\n" .. S("Today: @1", C("#FCD203", format_time(daily_playtime)))
+
+        local session = sessions[target]
+        if session then
+            local elapsed = current_time - session.joined_at
+            msg = msg .. " | " .. S("Current session: @1", C("#FCD203", format_time(elapsed)))
+        end
+
         return true, msg
     end,
 })
@@ -430,7 +462,7 @@ local function reset_stats(playername)
     end
 
     local current_time = os.time()
-    update_playtime(playername)
+    update_playtime(playername, current_time)
 
     if reset_confirmations[playername] then
         local time_left = reset_confirmations[playername] - current_time
@@ -491,10 +523,15 @@ core.register_chatcommand("set_stats", {
             return false, S("Player @1 not found", target)
         end
 
+        local current_time = os.time()
+        local session
+        if stat_type == "playtime" then
+            session = account_playtime(target, stats, current_time)
+        end
         local old_val = stats[stat_type]
         stats[stat_type] = amount
 
-        if not set_stats(target, stats) then
+        if not set_stats(target, stats, session, current_time) then
             return false, S("Failed to save statistics for @1", target)
         end
 
@@ -515,17 +552,33 @@ core.register_chatcommand("set_stats", {
 playerstats = {}
 
 
--- All statistics for the player, or nil if the player does not exist
--- Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
+-- All statistics for the player, or nil if the player does not exist.
+-- A recorded daily total also includes playtime_today and playtime_day_start.
 function playerstats.get_stats(playername)
     return get_stats(playername)
 end
 
 
--- Set a specified stat for a player, it will increase the the old value by the new one
--- stats: Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
+-- Replace the player's statistics while preserving the recorded daily total.
 function playerstats.set_stats(playername, stats)
-    return set_stats(playername, stats)
+    if not is_valid_playername(playername) or type(stats) ~= "table" then
+        return false
+    end
+
+    local previous = get_stats(playername) or default_stats
+    local replacement = table.copy(stats)
+    replacement.playtime_day_start = previous.playtime_day_start
+    replacement.playtime_today = previous.playtime_today
+    replacement.playtime = previous.playtime
+
+    local current_time = os.time()
+    local session = account_playtime(playername, replacement, current_time)
+    local requested_playtime = math.max(0, math.floor(tonumber(stats.playtime) or 0))
+    if requested_playtime ~= previous.playtime then
+        replacement.playtime = requested_playtime
+    end
+
+    return set_stats(playername, replacement, session, current_time)
 end
 
 
@@ -602,7 +655,7 @@ if core.get_modpath("atl_server_statistics") then
 
         local migrated_count = 0
         for player_name, player_stats in pairs(migrated_players) do
-            if set_stats(player_name, player_stats) then
+            if playerstats.set_stats(player_name, player_stats) then
                 migrated_count = migrated_count + 1
             end
         end
