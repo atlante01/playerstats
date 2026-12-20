@@ -21,4 +21,5 @@ these terms and conditions.
 
 local version = "1.0.0"
 
-dofile("playerstats/src/api.lua")
+local modpath = core.get_modpath(core.get_current_modname())
+dofile(modpath .. "/src/api.lua")
