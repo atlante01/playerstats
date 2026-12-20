@@ -95,7 +95,7 @@ local function get_stats(playername)
     return stats
 end
 
-local function set_stats(playername, stats)
+local function set_stats(playername, stats, session, accounted_until)
     if not is_valid_playername or not stats or type(stats) ~= "table" then
         return false
     end
@@ -113,7 +113,14 @@ local function set_stats(playername, stats)
         return false
     end
 
-    return save_data("stats_" .. playername, data)
+    if not save_data("stats_" .. playername, data) then
+        return false
+    end
+
+    if session then
+        session.accounted_until = accounted_until
+    end
+    return true
 end
 
 -- Fonction to ensure player statistics are initialized
@@ -136,21 +143,6 @@ local function ensure_stats(playername)
     end
 
     return stats
-end
-
-local function modify_stat(playername, stat_key, amount)
-    if not playername or not stat_key or not amount or amount == 0 then
-        return false
-    end
-
-    local stats = ensure_stats(playername)
-    if not stats then
-        return false
-    end
-
-    -- We add the amount to the specified stat
-    stats[stat_key] = stats[stat_key] + amount
-    return set_stats(playername, stats) -- We replace the old stats by the new ones
 end
 
 local function player_exists(playername)
@@ -204,7 +196,21 @@ local function get_daily_playtime(stats, day_start)
     return stats.playtime_day_start == day_start and tonumber(stats.playtime_today) or 0
 end
 
--- Save the cumulative and daily totals together before advancing the session.
+-- Apply connected time to the stats being written. Advance the session only after saving.
+local function account_playtime(playername, stats, current_time)
+    local session = sessions[playername]
+    if not session or current_time <= session.accounted_until then
+        return nil
+    end
+
+    local day_start = start_of_day(current_time)
+    local today_elapsed = current_time - math.max(day_start, session.accounted_until)
+    stats.playtime = stats.playtime + (current_time - session.accounted_until)
+    stats.playtime_today = get_daily_playtime(stats, day_start) + today_elapsed
+    stats.playtime_day_start = day_start
+    return session
+end
+
 local function update_playtime(playername, current_time)
     local session = sessions[playername]
     if not session or current_time <= session.accounted_until then
@@ -216,17 +222,27 @@ local function update_playtime(playername, current_time)
         return false
     end
 
-    local day_start = start_of_day(current_time)
-    local today_elapsed = current_time - math.max(day_start, session.accounted_until)
-    stats.playtime = stats.playtime + current_time - session.accounted_until
-    stats.playtime_today = get_daily_playtime(stats, day_start) + today_elapsed
-    stats.playtime_day_start = day_start
-    if not set_stats(playername, stats) then
+    account_playtime(playername, stats, current_time)
+    return set_stats(playername, stats, session, current_time)
+end
+
+local function modify_stat(playername, stat_key, amount)
+    if not playername or not stat_key or not amount or amount == 0 then
         return false
     end
 
-    session.accounted_until = current_time
-    return true
+    local stats = ensure_stats(playername)
+    if not stats then
+        return false
+    end
+
+    local current_time = os.time()
+    local session
+    if stat_key == "playtime" then
+        session = account_playtime(playername, stats, current_time)
+    end
+    stats[stat_key] = stats[stat_key] + amount
+    return set_stats(playername, stats, session, current_time)
 end
 
 -- We use batches to avoid too many calls to modify_stat, like when we have more of 30+ player, it can be very dangerous in terms of used ressources
@@ -507,10 +523,15 @@ core.register_chatcommand("set_stats", {
             return false, S("Player @1 not found", target)
         end
 
+        local current_time = os.time()
+        local session
+        if stat_type == "playtime" then
+            session = account_playtime(target, stats, current_time)
+        end
         local old_val = stats[stat_type]
         stats[stat_type] = amount
 
-        if not set_stats(target, stats) then
+        if not set_stats(target, stats, session, current_time) then
             return false, S("Failed to save statistics for @1", target)
         end
 
@@ -531,17 +552,33 @@ core.register_chatcommand("set_stats", {
 playerstats = {}
 
 
--- All statistics for the player, or nil if the player does not exist
--- Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
+-- All statistics for the player, or nil if the player does not exist.
+-- A recorded daily total also includes playtime_today and playtime_day_start.
 function playerstats.get_stats(playername)
     return get_stats(playername)
 end
 
 
--- Set a specified stat for a player, it will increase the the old value by the new one
--- stats: Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
+-- Replace the player's statistics while preserving the recorded daily total.
 function playerstats.set_stats(playername, stats)
-    return set_stats(playername, stats)
+    if not is_valid_playername(playername) or type(stats) ~= "table" then
+        return false
+    end
+
+    local previous = get_stats(playername) or default_stats
+    local replacement = table.copy(stats)
+    replacement.playtime_day_start = previous.playtime_day_start
+    replacement.playtime_today = previous.playtime_today
+    replacement.playtime = previous.playtime
+
+    local current_time = os.time()
+    local session = account_playtime(playername, replacement, current_time)
+    local requested_playtime = math.max(0, math.floor(tonumber(stats.playtime) or 0))
+    if requested_playtime ~= previous.playtime then
+        replacement.playtime = requested_playtime
+    end
+
+    return set_stats(playername, replacement, session, current_time)
 end
 
 
@@ -618,7 +655,7 @@ if core.get_modpath("atl_server_statistics") then
 
         local migrated_count = 0
         for player_name, player_stats in pairs(migrated_players) do
-            if set_stats(player_name, player_stats) then
+            if playerstats.set_stats(player_name, player_stats) then
                 migrated_count = migrated_count + 1
             end
         end
