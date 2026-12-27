@@ -73,8 +73,9 @@ Examples:
 
 ### Api support
 
-All statistics for the player, or nil if the player does not exist
-Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
+Returns the player's statistics, or `nil` if the player does not exist.
+When daily playtime has been recorded, the table also includes `playtime_today`
+in seconds and `playtime_day_start`, the Unix timestamp of that day's server midnight.
 ```lua
 function playerstats.get_stats(playername)
     return get_stats(playername)
@@ -82,13 +83,10 @@ end
 ```
 
 
-Set a specified stat for a player, it will increase the the old value by the new one
-stats: Kills, deaths, messages, blocks_broken, blocks_placed, items_crafted, playtime
-```lua
-function playerstats.set_stats(playername, stats)
-    return set_stats(playername, stats)
-end
-```
+`playerstats.set_stats(playername, stats)` replaces the player statistics and
+preserves the mod-managed daily playtime fields. A changed `playtime` sets the
+lifetime total at the time of the write. Passing the currently stored value
+lets any connected time since the previous update accrue as usual.
 
 kills, deaths, messages, blocks_broken, blocks_placed, items_crafted
 and playtime (in seconds)
